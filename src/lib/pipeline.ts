@@ -37,6 +37,10 @@ export async function runWeeklyPipeline(
     adapters?: ModelAdapter[];
     fetcher?: typeof fetchWithRetry;
     pagesPerSubreddit?: number;
+    enrichLimit?: number;
+    maxUnprocessed?: number;
+    skipDrafts?: boolean;
+    quickMode?: boolean;
     skipPace?: boolean;
     forceDrafts?: boolean;
   } = {}
@@ -74,7 +78,10 @@ export async function runWeeklyPipeline(
 
   try {
     if (step === "all" || step === "ingest") {
-      const pilgrimRes = await syncPilgrimKnowledgeBase(db, { fetcher: opts.fetcher });
+      const pilgrimRes = await syncPilgrimKnowledgeBase(db, {
+        enrichLimit: opts.enrichLimit ?? (opts.quickMode ? 0 : 12),
+        fetcher: opts.fetcher,
+      });
       retriesCount += pilgrimRes.retries;
       errors.push(...pilgrimRes.errors);
       notes.push(
@@ -83,7 +90,7 @@ export async function runWeeklyPipeline(
 
       const ingestRes = await ingestRedditDiscussions(db, runId, {
         fetcher: opts.fetcher,
-        pagesPerSubreddit: opts.pagesPerSubreddit,
+        pagesPerSubreddit: opts.pagesPerSubreddit ?? (opts.quickMode ? 1 : 4),
       });
       ingestedCount = ingestRes.relevant;
       newDiscussionsCount = ingestRes.inserted;
@@ -94,7 +101,9 @@ export async function runWeeklyPipeline(
       );
 
       if (aiClient) {
-        const clusterRes = await extractAndClusterDiscussions(db, aiClient);
+        const clusterRes = await extractAndClusterDiscussions(db, aiClient, {
+          maxUnprocessed: opts.maxUnprocessed ?? (opts.quickMode ? 24 : 180),
+        });
         extractedQuestionsCount = clusterRes.relevantQuestions;
         retriesCount += clusterRes.retries;
         notes.push(
@@ -107,7 +116,7 @@ export async function runWeeklyPipeline(
         notes.push(`Opportunity scoring updated for ${scoredCount} clusters.`);
       }
 
-      if (aiClient) {
+      if (aiClient && !opts.skipDrafts && !opts.quickMode) {
         const draftRes = await generateTopContentDrafts(db, aiClient, { force: opts.forceDrafts });
         draftsGenerated = draftRes.generated;
         retriesCount += draftRes.retries;
@@ -116,10 +125,11 @@ export async function runWeeklyPipeline(
     }
 
     if (step === "all" || step === "benchmark") {
-      const adapters = opts.adapters ?? buildConfiguredAdapters(aiClient);
+      const adapters = opts.adapters ?? buildConfiguredAdapters(aiClient, { quickMode: opts.quickMode });
       const benchRes = await runShareOfVoiceBenchmark(db, runId, runDate, {
         adapters,
-        skipPace: opts.skipPace,
+        skipPace: opts.skipPace ?? opts.quickMode,
+        concurrency: opts.quickMode ? 3 : 1,
       });
       benchmarkSuccessCount = benchRes.successCount;
       benchmarkFailCount = benchRes.failCount;

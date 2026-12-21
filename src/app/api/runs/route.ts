@@ -13,10 +13,15 @@ export async function POST(req: Request) {
         ? (body.step as PipelineStep)
         : "all";
 
+    const isServerless = Boolean(
+      process.env.NETLIFY || process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    );
+
     const result = await runWeeklyPipeline(getDb(), {
       step,
       runType: step === "all" || step === "export" ? "manual" : step,
       forceDrafts: Boolean(body.forceDrafts),
+      quickMode: isServerless,
     });
 
     return NextResponse.json(result);

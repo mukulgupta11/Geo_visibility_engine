@@ -1,7 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { TRACKED_BRANDS, getAiConfig } from "./config";
+import { validateContentSafety } from "./content";
+import { markStaleRunsFailed } from "./db";
 
 export interface DashboardData {
+  snapshotFallback?: boolean;
   configStatus: {
     geminiConfigured: boolean;
     openaiConfigured: boolean;
@@ -156,7 +161,223 @@ export interface BenchmarkResponseRow {
   error_message: string | null;
 }
 
+function parseCsvRecords(content: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (inQuotes) {
+      if (ch === '"' && content[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && content[i + 1] === "\n") i++;
+      row.push(cell);
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+function loadCommittedOutputFallback(): {
+  clusters: ClusterViewRow[];
+  drafts: DraftRow[];
+  brandComparison: BrandSovRow[];
+  modelComparison: ModelBrandSovRow[];
+  historicalTrend: HistoricalTrendRow[];
+} {
+  const clusters: ClusterViewRow[] = [];
+  const drafts: DraftRow[] = [];
+  const brandComparison: BrandSovRow[] = [];
+  const modelComparison: ModelBrandSovRow[] = [];
+  const historicalTrend: HistoricalTrendRow[] = [];
+
+  try {
+    const qPath = path.resolve(process.cwd(), "output/questions.csv");
+    if (fs.existsSync(qPath)) {
+      const records = parseCsvRecords(fs.readFileSync(qPath, "utf8")).slice(1);
+      for (const rec of records) {
+        const [idStr, question, mentionsStr, latestDate, urlsStr] = rec;
+        const urls = (urlsStr || "").split("|").map((u) => u.trim()).filter(Boolean);
+        const mentions = Number(mentionsStr) || 1;
+        clusters.push({
+          id: Number(idStr) || clusters.length + 1,
+          representative_question: question || "",
+          primary_intent: "question",
+          main_topic: "hair care",
+          mentions_count: mentions,
+          recent_7d_count: 0,
+          prev_7d_count: 0,
+          latest_date: latestDate || "",
+          example_urls: urls,
+          pilgrim_relevance_score: 0.5,
+          brand_coverage_gap: 1,
+          matched_products: [],
+          matched_articles: [],
+          opportunity_score: Number((65 + Math.min(25, mentions * 3)).toFixed(2)),
+          opportunity_reason: `${mentions} collected Reddit discussion(s), latest ${latestDate} (loaded from committed output/questions.csv).`,
+          discussions: urls.map((u, idx) => ({
+            id: idx + 1,
+            subreddit: u.match(/reddit\.com\/r\/([^/]+)/)?.[1] || "reddit",
+            title: question || u,
+            url: u,
+            published_at: latestDate || "",
+            score: 0,
+            num_comments: 0,
+            consumer_intent: "question",
+          })),
+        });
+      }
+    }
+  } catch {
+    // Ignore missing/unreadable snapshot CSV
+  }
+
+  try {
+    const cDir = path.resolve(process.cwd(), "output/content");
+    if (fs.existsSync(cDir)) {
+      const files = fs.readdirSync(cDir).filter((f) => f.endsWith(".md")).sort();
+      files.forEach((file, idx) => {
+        const md = fs.readFileSync(path.join(cDir, file), "utf8");
+        const title = md.split("\n").find((l) => l.startsWith("# "))?.replace(/^#\s+/, "").trim() || file;
+        const typeMatch = md.match(/\*\*Content Type:\*\*\s*(\w+)/i)?.[1]?.toLowerCase() || "blog";
+        const safety = validateContentSafety(md);
+        drafts.push({
+          id: idx + 1,
+          cluster_id: idx + 1,
+          content_type: typeMatch,
+          title,
+          slug: file.replace(/\.md$/, ""),
+          markdown: md,
+          file_path: `output/content/${file}`,
+          safety_passed: safety.passed,
+          safety_issues: safety.issues,
+          review_status: "pending_review",
+          generated_at: "",
+        });
+      });
+    }
+  } catch {
+    // Ignore missing/unreadable drafts dir
+  }
+
+  try {
+    const sPath = path.resolve(process.cwd(), "output/share_of_voice.csv");
+    if (fs.existsSync(sPath)) {
+      const records = parseCsvRecords(fs.readFileSync(sPath, "utf8")).slice(1);
+      const byDateModel = new Map<
+        string,
+        { runDate: string; model: string; total: number; counts: Map<string, number> }
+      >();
+      const byDate = new Map<string, { total: number; counts: Map<string, number> }>();
+
+      for (const [runDate, model, brand, mentionsStr, totalStr] of records) {
+        if (!runDate || !model || !brand) continue;
+        const mentions = Number(mentionsStr) || 0;
+        const total = Number(totalStr) || 0;
+
+        const dmKey = `${runDate}::${model}`;
+        let dm = byDateModel.get(dmKey);
+        if (!dm) {
+          dm = { runDate, model, total, counts: new Map() };
+          byDateModel.set(dmKey, dm);
+        }
+        dm.counts.set(brand, mentions);
+
+        let dEntry = byDate.get(runDate);
+        if (!dEntry) {
+          dEntry = { total: 0, counts: new Map() };
+          byDate.set(runDate, dEntry);
+        }
+        dEntry.counts.set(brand, (dEntry.counts.get(brand) || 0) + mentions);
+        if (brand === TRACKED_BRANDS[0]) {
+          dEntry.total += total;
+        }
+      }
+
+      const sortedDates = Array.from(byDate.keys()).sort();
+      const latestDate = sortedDates[sortedDates.length - 1];
+      if (latestDate) {
+        const latestTotals = byDate.get(latestDate)!;
+        for (const brand of TRACKED_BRANDS) {
+          const mentions = latestTotals.counts.get(brand) || 0;
+          const total = latestTotals.total || 0;
+          brandComparison.push({
+            brand,
+            mentions,
+            citations: 0,
+            totalQuestions: total,
+            mentionSov: total > 0 ? Number(((mentions / total) * 100).toFixed(1)) : 0,
+            citationSov: 0,
+          });
+        }
+        for (const dm of byDateModel.values()) {
+          if (dm.runDate !== latestDate) continue;
+          modelComparison.push({
+            model: dm.model,
+            provider: "google",
+            totalQuestions: dm.total,
+            failedQuestions: 0,
+            groundingUsed: false,
+            brands: TRACKED_BRANDS.map((brand) => {
+              const m = dm.counts.get(brand) || 0;
+              return {
+                brand,
+                mentions: m,
+                citations: 0,
+                mentionSov: dm.total > 0 ? Number(((m / dm.total) * 100).toFixed(1)) : 0,
+                citationSov: 0,
+              };
+            }),
+          });
+        }
+      }
+
+      sortedDates.forEach((date, idx) => {
+        const dEntry = byDate.get(date)!;
+        const brandSov: Record<string, number> = {};
+        for (const brand of TRACKED_BRANDS) {
+          const m = dEntry.counts.get(brand) || 0;
+          brandSov[brand] = dEntry.total > 0 ? Number(((m / dEntry.total) * 100).toFixed(1)) : 0;
+        }
+        historicalTrend.push({
+          runId: idx + 1,
+          runDate: date,
+          totalQuestions: dEntry.total,
+          brandSov,
+        });
+      });
+    }
+  } catch {
+    // Ignore missing/unreadable SOV CSV
+  }
+
+  return { clusters, drafts, brandComparison, modelComparison, historicalTrend };
+}
+
 export function getDashboardData(db: DatabaseSync): DashboardData {
+  markStaleRunsFailed(db);
   const cfg = getAiConfig();
   const configuredModels = [
     ...(cfg.geminiApiKey ? cfg.geminiBenchmarkModels : []),
@@ -416,7 +637,25 @@ export function getDashboardData(db: DatabaseSync): DashboardData {
     .sort((a, b) => b.count - a.count)
     .slice(0, 15);
 
+  const needClusters = clusters.length === 0;
+  const needDrafts = drafts.length === 0;
+  const needSov = parsedResponses.length === 0;
+  const fallback = needClusters || needDrafts || needSov ? loadCommittedOutputFallback() : null;
+
+  const finalClusters = needClusters && fallback ? fallback.clusters : clusters;
+  const finalDrafts = needDrafts && fallback ? fallback.drafts : drafts;
+  const finalBrandComparison = needSov && fallback ? fallback.brandComparison : brandComparison;
+  const finalModelComparison = needSov && fallback ? fallback.modelComparison : modelComparison;
+  const finalHistoricalTrend = needSov && fallback ? fallback.historicalTrend : historicalTrend;
+  const finalLatestPilgrim = finalBrandComparison.find((b) => b.brand === "Pilgrim") || null;
+
   return {
+    snapshotFallback: Boolean(
+      fallback &&
+        ((needClusters && fallback.clusters.length > 0) ||
+          (needSov && fallback.brandComparison.length > 0) ||
+          (needDrafts && fallback.drafts.length > 0))
+    ),
     configStatus: {
       geminiConfigured: Boolean(cfg.geminiApiKey),
       openaiConfigured: Boolean(cfg.openaiApiKey),
@@ -425,25 +664,25 @@ export function getDashboardData(db: DatabaseSync): DashboardData {
     },
     kpis: {
       totalDiscussions,
-      totalClusters: clusters.length,
-      risingClusters: clusters.filter((c) => c.recent_7d_count > c.prev_7d_count).length,
+      totalClusters: finalClusters.length,
+      risingClusters: finalClusters.filter((c) => c.recent_7d_count > c.prev_7d_count).length,
       pilgrimProductsCount: products.length,
       brandArticlesCount,
-      latestPilgrimMentionSov: latestPilgrim ? latestPilgrim.mentionSov : null,
-      latestPilgrimCitationSov: latestPilgrim ? latestPilgrim.citationSov : null,
+      latestPilgrimMentionSov: finalLatestPilgrim ? finalLatestPilgrim.mentionSov : null,
+      latestPilgrimCitationSov: finalLatestPilgrim ? finalLatestPilgrim.citationSov : null,
       pilgrimSovDelta:
         latestPilgrim && prevPilgrim
           ? Number((latestPilgrim.mentionSov - prevPilgrim.mentionSov).toFixed(1))
           : null,
       latestRun: latestSuccessfulRun,
     },
-    clusters,
+    clusters: finalClusters,
     products,
-    drafts,
+    drafts: finalDrafts,
     sovSummary: {
-      brandComparison,
-      modelComparison,
-      historicalTrend,
+      brandComparison: finalBrandComparison,
+      modelComparison: finalModelComparison,
+      historicalTrend: finalHistoricalTrend,
       absentQuestions,
       topCitedDomains,
       recentResponses: parsedResponses.slice(0, 60),

@@ -90,17 +90,19 @@ export function recomputeClusterMetrics(db: DatabaseSync): void {
 
 export async function extractAndClusterDiscussions(
   db: DatabaseSync,
-  aiClient: AiClient
+  aiClient: AiClient,
+  opts: { maxUnprocessed?: number } = {}
 ): Promise<ClusterSummary> {
+  const limit = opts.maxUnprocessed ?? 180;
   const unprocessed = db
     .prepare(`
       SELECT id, external_id, subreddit, title, body, published_at
       FROM discussions
       WHERE processed_at IS NULL AND is_relevant = 1
       ORDER BY published_at DESC
-      LIMIT 180
+      LIMIT ?
     `)
-    .all() as Array<{
+    .all(limit) as Array<{
       id: number;
       external_id: string;
       subreddit: string;

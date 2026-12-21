@@ -6,7 +6,7 @@ import type { AiClient } from "@/lib/ai";
 import { detectCitedBrands, detectMentionedBrands, runShareOfVoiceBenchmark } from "@/lib/benchmark";
 import { validateContentSafety } from "@/lib/content";
 import { getDashboardData } from "@/lib/dashboard";
-import { closeDb, getDb } from "@/lib/db";
+import { closeDb, getDb, markStaleRunsFailed } from "@/lib/db";
 import { escapeCsvCell, exportQuestionsCsv, exportShareOfVoiceCsv } from "@/lib/export";
 import type { fetchWithRetry } from "@/lib/http";
 import { isHairRelevantPost, normalizeText } from "@/lib/ingest";
@@ -330,6 +330,19 @@ describe("End-to-end weekly pipeline, idempotency, and SOV failure handling", ()
         }
       };
       assertPlainPrototypes(dash);
+
+      // Verify stale running rows are recovered cleanly
+      const staleTime = new Date(Date.now() - 300_000).toISOString();
+      db.prepare("INSERT INTO runs (run_type, run_date, started_at, status) VALUES ('ingest', '2026-12-21', ?, 'running')").run(
+        staleTime
+      );
+      expect(markStaleRunsFailed(db, 120_000)).toBe(1);
+      const staleRow = db.prepare("SELECT status, error_summary FROM runs ORDER BY id DESC LIMIT 1").get() as {
+        status: string;
+        error_summary: string;
+      };
+      expect(staleRow.status).toBe("failed");
+      expect(staleRow.error_summary).toContain("timeout");
     } finally {
       process.chdir(origCwd);
     }

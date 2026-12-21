@@ -84,7 +84,8 @@ export default function DashboardClient({ initialData }: { initialData: Dashboar
       }
       await refreshDashboard();
     } catch {
-      setRunMessage("Failed to trigger pipeline run.");
+      setRunMessage("Pipeline request failed or exceeded host timeout; refreshed execution history.");
+      await refreshDashboard().catch(() => undefined);
     } finally {
       setRunningStep(null);
     }
@@ -197,6 +198,14 @@ export default function DashboardClient({ initialData }: { initialData: Dashboar
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        {data.snapshotFallback && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
+            <strong>Showing committed repository outputs (`output/`).</strong> Ephemeral serverless
+            storage started empty; use <strong>Run Ingest</strong> or <strong>Run SOV Benchmark</strong>{" "}
+            above to run live quick passes in `/tmp`.
+          </div>
+        )}
+
         {!data.configStatus.geminiConfigured && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
             <strong>GEMINI_API_KEY is not set in `.env`.</strong> Public Reddit ingestion and Pilgrim

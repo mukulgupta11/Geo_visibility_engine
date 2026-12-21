@@ -35,7 +35,8 @@ export function getDbPath(): string {
 }
 
 export function getDb(customPath?: string): DatabaseSync {
-  const requestedPath = customPath ? path.resolve(customPath) : getDbPath();
+  const requestedPath =
+    customPath === ":memory:" ? ":memory:" : customPath ? path.resolve(customPath) : getDbPath();
   const targetPath = ensureWritablePath(requestedPath);
   if (cachedDb && cachedPath === targetPath) {
     return cachedDb;
@@ -60,6 +61,21 @@ export function closeDb(): void {
     cachedDb = null;
     cachedPath = null;
   }
+}
+
+export function markStaleRunsFailed(db: DatabaseSync, maxAgeMs = 120_000): number {
+  const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
+  const nowIso = new Date().toISOString();
+  const res = db
+    .prepare(`
+      UPDATE runs
+      SET status = 'failed',
+          finished_at = COALESCE(finished_at, ?),
+          error_summary = COALESCE(error_summary, 'Execution interrupted or exceeded serverless timeout')
+      WHERE status = 'running' AND started_at < ?
+    `)
+    .run(nowIso, cutoffIso);
+  return Number(res.changes || 0);
 }
 
 export function initSchema(db: DatabaseSync): void {

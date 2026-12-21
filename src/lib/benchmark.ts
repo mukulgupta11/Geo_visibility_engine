@@ -61,12 +61,16 @@ export function sanitizeErrorMessage(err: unknown): string {
     .slice(0, 300);
 }
 
-export function buildConfiguredAdapters(aiClient?: AiClient): ModelAdapter[] {
+export function buildConfiguredAdapters(
+  aiClient?: AiClient,
+  opts: { quickMode?: boolean } = {}
+): ModelAdapter[] {
   const cfg = getAiConfig();
   const adapters: ModelAdapter[] = [];
 
   if (aiClient) {
-    for (const model of cfg.geminiBenchmarkModels) {
+    const models = opts.quickMode ? [cfg.geminiFastModel] : cfg.geminiBenchmarkModels;
+    for (const model of models) {
       let useGrounding = cfg.geminiSearchGrounding !== "false";
       let testedGrounding = false;
       const isFlashLite = model.includes("flash-lite");
@@ -74,7 +78,7 @@ export function buildConfiguredAdapters(aiClient?: AiClient): ModelAdapter[] {
       adapters.push({
         provider: "google",
         model,
-        paceMs: isFlashLite ? 4200 : 12500,
+        paceMs: opts.quickMode ? 0 : isFlashLite ? 4200 : 12500,
         async ask(question: string) {
           const prompt = `Answer this consumer hair-care question concisely and helpfully for a shopper in India, recommending relevant products or brands where appropriate and citing reliable sources when available:\n\n${question}`;
           if (useGrounding) {
@@ -223,7 +227,7 @@ export async function runShareOfVoiceBenchmark(
   db: DatabaseSync,
   runId: number,
   runDate: string,
-  opts: { adapters?: ModelAdapter[]; skipPace?: boolean } = {}
+  opts: { adapters?: ModelAdapter[]; skipPace?: boolean; concurrency?: number } = {}
 ): Promise<BenchmarkSummary> {
   const adapters = opts.adapters ?? [];
   const questions = db
@@ -261,76 +265,82 @@ export async function runShareOfVoiceBenchmark(
       retries = excluded.retries
   `);
 
+  const batchSize = Math.max(1, opts.concurrency ?? 1);
+
   for (const adapter of adapters) {
     let modelGroundingNoteAdded = false;
 
-    for (let i = 0; i < questions.length; i++) {
-      const q = questions[i];
-      const t0 = Date.now();
-      try {
-        const res = await adapter.ask(q.question);
-        const latencyMs = Date.now() - t0;
-        const mentioned = detectMentionedBrands(res.rawResponse);
-        const cited = detectCitedBrands(res.citations, res.rawResponse);
-        const allCitations = [
-          ...res.citations,
-          ...extractInlineUrls(res.rawResponse)
-            .filter((u) => !res.citations.some((c) => c.url === u))
-            .map((u) => ({ title: u, url: u })),
-        ];
+    for (let i = 0; i < questions.length; i += batchSize) {
+      const batch = questions.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (q) => {
+          const t0 = Date.now();
+          try {
+            const res = await adapter.ask(q.question);
+            const latencyMs = Date.now() - t0;
+            const mentioned = detectMentionedBrands(res.rawResponse);
+            const cited = detectCitedBrands(res.citations, res.rawResponse);
+            const allCitations = [
+              ...res.citations,
+              ...extractInlineUrls(res.rawResponse)
+                .filter((u) => !res.citations.some((c) => c.url === u))
+                .map((u) => ({ title: u, url: u })),
+            ];
 
-        insertStmt.run(
-          runId,
-          runDate,
-          adapter.provider,
-          adapter.model,
-          q.id,
-          q.question,
-          "success",
-          res.rawResponse,
-          res.groundingUsed ? 1 : 0,
-          JSON.stringify(mentioned),
-          JSON.stringify(cited),
-          JSON.stringify(allCitations),
-          null,
-          latencyMs,
-          res.retries,
-          new Date().toISOString()
-        );
-        summary.successCount++;
-        summary.retries += res.retries;
+            insertStmt.run(
+              runId,
+              runDate,
+              adapter.provider,
+              adapter.model,
+              q.id,
+              q.question,
+              "success",
+              res.rawResponse,
+              res.groundingUsed ? 1 : 0,
+              JSON.stringify(mentioned),
+              JSON.stringify(cited),
+              JSON.stringify(allCitations),
+              null,
+              latencyMs,
+              res.retries,
+              new Date().toISOString()
+            );
+            summary.successCount++;
+            summary.retries += res.retries;
 
-        if (!res.groundingUsed && adapter.provider === "google" && !modelGroundingNoteAdded) {
-          summary.notes.push(
-            `${adapter.model}: evaluated without live Google Search grounding (free-tier API mode).`
-          );
-          modelGroundingNoteAdded = true;
-        }
-      } catch (err) {
-        const latencyMs = Date.now() - t0;
-        const cleanErr = sanitizeErrorMessage(err);
-        insertStmt.run(
-          runId,
-          runDate,
-          adapter.provider,
-          adapter.model,
-          q.id,
-          q.question,
-          "failed",
-          null,
-          0,
-          "[]",
-          "[]",
-          "[]",
-          cleanErr,
-          latencyMs,
-          0,
-          new Date().toISOString()
-        );
-        summary.failCount++;
-      }
+            if (!res.groundingUsed && adapter.provider === "google" && !modelGroundingNoteAdded) {
+              summary.notes.push(
+                `${adapter.model}: evaluated without live Google Search grounding (free-tier API mode).`
+              );
+              modelGroundingNoteAdded = true;
+            }
+          } catch (err) {
+            const latencyMs = Date.now() - t0;
+            const cleanErr = sanitizeErrorMessage(err);
+            insertStmt.run(
+              runId,
+              runDate,
+              adapter.provider,
+              adapter.model,
+              q.id,
+              q.question,
+              "failed",
+              null,
+              0,
+              "[]",
+              "[]",
+              "[]",
+              cleanErr,
+              latencyMs,
+              0,
+              new Date().toISOString()
+            );
+            summary.failCount++;
+          }
+        })
+      );
 
-      if (!opts.skipPace && adapter.paceMs > 0 && i + 1 < questions.length) {
+      if (!opts.skipPace && adapter.paceMs > 0 && i + batchSize < questions.length) {
         await sleep(adapter.paceMs);
       }
     }
