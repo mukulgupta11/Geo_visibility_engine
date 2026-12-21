@@ -1,0 +1,25 @@
+run_date,model,brand,answers_mentioning,total_questions
+2026-12-20,gemini-3.5-flash-lite,Pilgrim,3,15
+2026-12-20,gemini-3.5-flash-lite,Minimalist,9,15
+2026-12-20,gemini-3.5-flash-lite,Mamaearth,3,15
+2026-12-20,gemini-3.5-flash-lite,The Derma Co,3,15
+2026-12-20,gemini-3.5-flash-lite,Plum,4,15
+2026-12-20,gemini-3.5-flash-lite,WOW Skin Science,0,15
+2026-12-20,gemini-3.8-flash,Pilgrim,1,3
+2026-12-20,gemini-3.8-flash,Minimalist,1,3
+2026-12-20,gemini-3.8-flash,Mamaearth,0,3
+2026-12-20,gemini-3.8-flash,The Derma Co,0,3
+2026-12-20,gemini-3.8-flash,Plum,0,3
+2026-12-20,gemini-3.8-flash,WOW Skin Science,0,3
+2026-12-21,gemini-3.5-flash-lite,Pilgrim,2,15
+2026-12-21,gemini-3.5-flash-lite,Minimalist,11,15
+2026-12-21,gemini-3.5-flash-lite,Mamaearth,3,15
+2026-12-21,gemini-3.5-flash-lite,The Derma Co,1,15
+2026-12-21,gemini-3.5-flash-lite,Plum,6,15
+2026-12-21,gemini-3.5-flash-lite,WOW Skin Science,0,15
+2026-12-21,gemini-3.8-flash,Pilgrim,1,5
+2026-12-21,gemini-3.8-flash,Minimalist,4,5
+2026-12-21,gemini-3.8-flash,Mamaearth,0,5
+2026-12-21,gemini-3.8-flash,The Derma Co,1,5
+2026-12-21,gemini-3.8-flash,Plum,0,5
+2026-12-21,gemini-3.8-flash,WOW Skin Science,0,5
