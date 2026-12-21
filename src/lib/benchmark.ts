@@ -71,7 +71,9 @@ export function buildConfiguredAdapters(
   if (aiClient) {
     const models = opts.quickMode ? [cfg.geminiFastModel] : cfg.geminiBenchmarkModels;
     for (const model of models) {
-      let useGrounding = cfg.geminiSearchGrounding !== "false";
+      let useGrounding = opts.quickMode
+        ? cfg.geminiSearchGrounding === "true"
+        : cfg.geminiSearchGrounding !== "false";
       let testedGrounding = false;
       const isFlashLite = model.includes("flash-lite");
 
@@ -227,12 +229,19 @@ export async function runShareOfVoiceBenchmark(
   db: DatabaseSync,
   runId: number,
   runDate: string,
-  opts: { adapters?: ModelAdapter[]; skipPace?: boolean; concurrency?: number } = {}
+  opts: {
+    adapters?: ModelAdapter[];
+    skipPace?: boolean;
+    concurrency?: number;
+    questionIds?: string[];
+  } = {}
 ): Promise<BenchmarkSummary> {
   const adapters = opts.adapters ?? [];
-  const questions = db
+  const allQuestions = db
     .prepare("SELECT id, question FROM benchmark_questions WHERE is_active = 1 ORDER BY id ASC")
     .all() as Array<{ id: string; question: string }>;
+  const filterIds = opts.questionIds?.length ? new Set(opts.questionIds) : null;
+  const questions = filterIds ? allQuestions.filter((q) => filterIds.has(q.id)) : allQuestions;
 
   const summary: BenchmarkSummary = {
     modelsAttempted: adapters.map((a) => a.model),

@@ -64,24 +64,74 @@ export default function DashboardClient({ initialData }: { initialData: Dashboar
     setRunningStep(step);
     setRunMessage(null);
     try {
-      const res = await fetch("/api/runs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ step }),
-      });
-      const json = (await res.json()) as {
-        status?: string;
-        notes?: string[];
-        errors?: string[];
-        error?: string;
-      };
-      if (!res.ok) {
-        setRunMessage(json.error || "Run failed");
-      } else {
-        setRunMessage(
-          `Run completed (${json.status}): ${(json.notes || []).slice(0, 3).join(" · ")}`
-        );
+      const stepsToRun: Array<"ingest" | "benchmark"> =
+        step === "all" ? ["ingest", "benchmark"] : [step];
+      const combinedNotes: string[] = [];
+
+      for (const s of stepsToRun) {
+        if (s === "benchmark" && data.isServerless) {
+          const chunks = [
+            ["q01", "q02", "q03"],
+            ["q04", "q05", "q06"],
+            ["q07", "q08", "q09"],
+            ["q10", "q11", "q12"],
+            ["q13", "q14", "q15"],
+          ];
+          let runId: number | undefined;
+          let lastJson: { status?: string; notes?: string[]; error?: string } = {};
+
+          for (let idx = 0; idx < chunks.length; idx++) {
+            setRunMessage(`Running SOV Benchmark chunk ${idx + 1}/${chunks.length}...`);
+            const res = await fetch("/api/runs", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                step: "benchmark",
+                existingRunId: runId,
+                questionIds: chunks[idx],
+                finalizeRun: idx === chunks.length - 1,
+              }),
+            });
+            const json = (await res.json()) as {
+              runId?: number;
+              status?: string;
+              notes?: string[];
+              error?: string;
+            };
+            if (!res.ok) {
+              setRunMessage(json.error || `Benchmark chunk ${idx + 1} failed`);
+              await refreshDashboard();
+              return;
+            }
+            if (json.runId) runId = json.runId;
+            lastJson = json;
+          }
+          if (lastJson.notes?.length) {
+            combinedNotes.push(`benchmark: ${lastJson.notes.slice(0, 2).join(" · ")}`);
+          }
+        } else {
+          const res = await fetch("/api/runs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ step: s }),
+          });
+          const json = (await res.json()) as {
+            status?: string;
+            notes?: string[];
+            error?: string;
+          };
+          if (!res.ok) {
+            setRunMessage(json.error || `Run (${s}) failed`);
+            await refreshDashboard();
+            return;
+          }
+          if (json.notes?.length) {
+            combinedNotes.push(`${s}: ${json.notes.slice(0, 2).join(" · ")}`);
+          }
+        }
       }
+
+      setRunMessage(`Completed: ${combinedNotes.join(" | ")}`);
       await refreshDashboard();
     } catch {
       setRunMessage("Pipeline request failed or exceeded host timeout; refreshed execution history.");

@@ -31,7 +31,7 @@ export interface AiClient {
 
 function isTransientError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|timeout|fetch failed)\b/i.test(msg);
+  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|timeout|TimeoutError|AbortError|aborted|fetch failed)\b/i.test(msg);
 }
 
 export function isGroundingUnsupportedError(err: unknown): boolean {
@@ -87,13 +87,19 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom > 0 ? dot / denom : 0;
 }
 
-export function createGeminiClient(apiKeyOverride?: string): AiClient {
+export function createGeminiClient(
+  apiKeyOverride?: string,
+  clientOpts: { quickMode?: boolean } = {}
+): AiClient {
   const cfg = getAiConfig();
   const apiKey = apiKeyOverride || cfg.geminiApiKey;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not configured. Add it to .env to run AI extraction, clustering, and Gemini benchmarking.");
   }
   const ai = new GoogleGenAI({ apiKey });
+  const maxRetries = clientOpts.quickMode ? 0 : 3;
+  const baseDelayMs = clientOpts.quickMode ? 0 : 2000;
+  const reqSignal = () => (clientOpts.quickMode ? AbortSignal.timeout(3500) : undefined);
 
   return {
     async extractQuestionsBatch(items) {
@@ -126,16 +132,33 @@ ${JSON.stringify(
   }))
 )}`;
 
-        const { value: response, retries } = await callWithBackoff(() =>
-          ai.models.generateContent({
-            model: cfg.geminiFastModel,
-            contents: prompt,
-            config: {
-              temperature: 0.1,
-              responseMimeType: "application/json",
-            },
-          })
-        );
+        const runBatchWithModel = (modelName: string) =>
+          callWithBackoff(
+            () =>
+              ai.models.generateContent({
+                model: modelName,
+                contents: prompt,
+                config: {
+                  temperature: 0.1,
+                  responseMimeType: "application/json",
+                  abortSignal: reqSignal(),
+                },
+              }),
+            maxRetries,
+            baseDelayMs
+          );
+
+        let batchRes;
+        try {
+          batchRes = await runBatchWithModel(cfg.geminiFastModel);
+        } catch (err) {
+          if (isTransientError(err) && cfg.geminiFastModel !== "gemini-3.1-flash-lite") {
+            batchRes = await runBatchWithModel("gemini-3.1-flash-lite");
+          } else {
+            throw err;
+          }
+        }
+        const { value: response, retries } = batchRes;
         totalRetries += retries;
 
         const text = (response.text || "[]").trim();
@@ -160,14 +183,18 @@ ${JSON.stringify(
 
       for (let i = 0; i < texts.length; i += 20) {
         const chunk = texts.slice(i, i + 20);
-        const { value: response, retries } = await callWithBackoff(() =>
-          ai.models.embedContent({
-            model: cfg.geminiEmbeddingModel,
-            contents: chunk,
-            config: {
-              outputDimensionality: 768,
-            },
-          })
+        const { value: response, retries } = await callWithBackoff(
+          () =>
+            ai.models.embedContent({
+              model: cfg.geminiEmbeddingModel,
+              contents: chunk,
+              config: {
+                outputDimensionality: 768,
+                abortSignal: reqSignal(),
+              },
+            }),
+          maxRetries,
+          baseDelayMs
         );
         totalRetries += retries;
 
@@ -195,19 +222,40 @@ ${JSON.stringify(
         config.tools = [{ googleSearch: {} }];
       }
 
-      const { value: response, retries } = await callWithBackoff(
-        () =>
-          ai.models.generateContent({
-            model: opts.model,
-            contents: opts.prompt,
-            config,
-          }),
-        3,
-        2000,
-        opts.noRetryOnGroundingError && opts.enableSearchGrounding
-          ? isGroundingUnsupportedError
-          : undefined
-      );
+      const runGen = (modelName: string) =>
+        callWithBackoff(
+          () =>
+            ai.models.generateContent({
+              model: modelName,
+              contents: opts.prompt,
+              config: {
+                ...config,
+                abortSignal: reqSignal(),
+              },
+            }),
+          maxRetries,
+          baseDelayMs,
+          opts.noRetryOnGroundingError && opts.enableSearchGrounding
+            ? isGroundingUnsupportedError
+            : undefined
+        );
+
+      let genRes;
+      try {
+        genRes = await runGen(opts.model);
+      } catch (err) {
+        if (
+          isTransientError(err) &&
+          clientOpts.quickMode &&
+          !opts.enableSearchGrounding &&
+          opts.model !== "gemini-3.1-flash-lite"
+        ) {
+          genRes = await runGen("gemini-3.1-flash-lite");
+        } else {
+          throw err;
+        }
+      }
+      const { value: response, retries } = genRes;
 
       const candidate = response.candidates?.[0];
       const gm = candidate?.groundingMetadata;

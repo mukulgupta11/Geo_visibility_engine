@@ -7,7 +7,13 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
   try {
-    const body = (await req.json().catch(() => ({}))) as { step?: string; forceDrafts?: boolean };
+    const body = (await req.json().catch(() => ({}))) as {
+      step?: string;
+      forceDrafts?: boolean;
+      existingRunId?: number;
+      questionIds?: string[];
+      finalizeRun?: boolean;
+    };
     const step: PipelineStep =
       body.step && ["all", "ingest", "benchmark", "export"].includes(body.step)
         ? (body.step as PipelineStep)
@@ -22,6 +28,14 @@ export async function POST(req: Request) {
       runType: step === "all" || step === "export" ? "manual" : step,
       forceDrafts: Boolean(body.forceDrafts),
       quickMode: isServerless,
+      existingRunId:
+        typeof body.existingRunId === "number" && body.existingRunId > 0
+          ? body.existingRunId
+          : undefined,
+      questionIds: Array.isArray(body.questionIds)
+        ? body.questionIds.filter((q): q is string => typeof q === "string")
+        : undefined,
+      finalizeRun: typeof body.finalizeRun === "boolean" ? body.finalizeRun : true,
     });
 
     return NextResponse.json(result);

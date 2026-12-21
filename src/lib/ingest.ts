@@ -61,7 +61,7 @@ export function buildCanonicalRedditUrl(post: ArcticShiftPost): string {
 
 export async function fetchArcticShiftSubreddit(
   subreddit: string,
-  opts: { pages?: number; afterEpoch?: number; fetcher?: typeof fetchWithRetry } = {}
+  opts: { pages?: number; afterEpoch?: number; fetcher?: typeof fetchWithRetry; quickMode?: boolean } = {}
 ): Promise<{ posts: ArcticShiftPost[]; retries: number }> {
   const pages = opts.pages ?? 4;
   const fetcher = opts.fetcher ?? fetchWithRetry;
@@ -84,8 +84,8 @@ export async function fetchArcticShiftSubreddit(
     const url = `https://arctic-shift.photon-reddit.com/api/posts/search?${params.toString()}`;
     const { response, retries: reqRetries } = await fetcher(url, {
       headers: { "User-Agent": "PilgrimGeoEngine/1.0 (research)" },
-      timeoutMs: 20000,
-      maxRetries: 2,
+      timeoutMs: opts.quickMode ? 4500 : 20000,
+      maxRetries: opts.quickMode ? 0 : 2,
       baseDelayMs: 2000,
       retryStatuses: [422],
     });
@@ -122,6 +122,7 @@ export async function ingestRedditDiscussions(
     subreddits?: readonly string[];
     pagesPerSubreddit?: number;
     fetcher?: typeof fetchWithRetry;
+    quickMode?: boolean;
   } = {}
 ): Promise<IngestSummary> {
   const subreddits = opts.subreddits ?? TARGET_SUBREDDITS;
@@ -156,56 +157,68 @@ export async function ingestRedditDiscussions(
     errors: [],
   };
 
-  for (const subreddit of subreddits) {
-    try {
-      const { posts, retries } = await fetchArcticShiftSubreddit(subreddit, {
+  const fetchedResults = await Promise.allSettled(
+    subreddits.map((subreddit) =>
+      fetchArcticShiftSubreddit(subreddit, {
         pages,
         afterEpoch,
         fetcher: opts.fetcher,
-      });
-      summary.retries += retries;
-      summary.fetched += posts.length;
+        quickMode: opts.quickMode,
+      }).then((res) => ({ subreddit, ...res }))
+    )
+  );
 
-      const seenIds = new Set<string>();
-      for (const post of posts) {
-        if (!post?.id || seenIds.has(post.id)) continue;
-        seenIds.add(post.id);
+  for (let i = 0; i < fetchedResults.length; i++) {
+    const result = fetchedResults[i];
+    const subreddit = subreddits[i];
+    if (result.status === "rejected") {
+      summary.errors.push(
+        result.reason instanceof Error ? result.reason.message : `Failed ingest for r/${subreddit}`
+      );
+      continue;
+    }
 
-        const rawTitle = (post.title || "").trim();
-        const rawBody = post.selftext === "[removed]" || post.selftext === "[deleted]" ? "" : (post.selftext || "").trim();
-        if (!isHairRelevantPost(rawTitle, rawBody)) continue;
+    const { posts, retries } = result.value;
+    summary.retries += retries;
+    summary.fetched += posts.length;
 
-        const cleanTitle = normalizeText(rawTitle);
-        const cleanBody = normalizeText(rawBody).slice(0, 2500);
-        if (cleanTitle.length < 8) continue;
+    const seenIds = new Set<string>();
+    for (const post of posts) {
+      if (!post?.id || seenIds.has(post.id)) continue;
+      seenIds.add(post.id);
 
-        summary.relevant++;
-        const externalId = `reddit:${post.id}`;
-        const existing = existsStmt.get(externalId) as { id?: number } | undefined;
-        const url = buildCanonicalRedditUrl(post);
-        const publishedAt = new Date((Number(post.created_utc) || Date.now() / 1000) * 1000).toISOString();
+      const rawTitle = (post.title || "").trim();
+      const rawBody = post.selftext === "[removed]" || post.selftext === "[deleted]" ? "" : (post.selftext || "").trim();
+      if (!isHairRelevantPost(rawTitle, rawBody)) continue;
 
-        upsertStmt.run(
-          externalId,
-          post.subreddit || subreddit,
-          url,
-          cleanTitle,
-          cleanBody,
-          publishedAt,
-          nowIso,
-          Math.max(0, Number(post.score) || 0),
-          Math.max(0, Number(post.num_comments) || 0),
-          runId
-        );
+      const cleanTitle = normalizeText(rawTitle);
+      const cleanBody = normalizeText(rawBody).slice(0, 2500);
+      if (cleanTitle.length < 8) continue;
 
-        if (existing?.id) {
-          summary.updated++;
-        } else {
-          summary.inserted++;
-        }
+      summary.relevant++;
+      const externalId = `reddit:${post.id}`;
+      const existing = existsStmt.get(externalId) as { id?: number } | undefined;
+      const url = buildCanonicalRedditUrl(post);
+      const publishedAt = new Date((Number(post.created_utc) || Date.now() / 1000) * 1000).toISOString();
+
+      upsertStmt.run(
+        externalId,
+        post.subreddit || subreddit,
+        url,
+        cleanTitle,
+        cleanBody,
+        publishedAt,
+        nowIso,
+        Math.max(0, Number(post.score) || 0),
+        Math.max(0, Number(post.num_comments) || 0),
+        runId
+      );
+
+      if (existing?.id) {
+        summary.updated++;
+      } else {
+        summary.inserted++;
       }
-    } catch (err) {
-      summary.errors.push(err instanceof Error ? err.message : `Failed ingest for r/${subreddit}`);
     }
   }
 

@@ -127,10 +127,15 @@ export function parseSitemapArticles(xml: string): Array<{ url: string; slug: st
 
 export async function syncPilgrimKnowledgeBase(
   db: DatabaseSync,
-  opts: { enrichLimit?: number; fetcher?: typeof fetchWithRetry } = {}
+  opts: { enrichLimit?: number; fetcher?: typeof fetchWithRetry; quickMode?: boolean } = {}
 ): Promise<PilgrimSyncSummary> {
   const fetcher = opts.fetcher ?? fetchWithRetry;
   const enrichLimit = opts.enrichLimit ?? 12;
+  const fetchOpts = {
+    headers: { "User-Agent": "PilgrimGeoEngine/1.0" },
+    timeoutMs: opts.quickMode ? 4500 : 20000,
+    maxRetries: opts.quickMode ? 0 : 3,
+  };
   const nowIso = new Date().toISOString();
   const summary: PilgrimSyncSummary = {
     productsDiscovered: 0,
@@ -141,9 +146,10 @@ export async function syncPilgrimKnowledgeBase(
   };
 
   try {
-    const { response: indexRes, retries: r0 } = await fetcher("https://discoverpilgrim.com/sitemap.xml", {
-      headers: { "User-Agent": "PilgrimGeoEngine/1.0" },
-    });
+    const { response: indexRes, retries: r0 } = await fetcher(
+      "https://discoverpilgrim.com/sitemap.xml",
+      fetchOpts
+    );
     summary.retries += r0;
     if (!indexRes.ok) {
       throw new Error(`Pilgrim sitemap.xml returned HTTP ${indexRes.status}`);
@@ -170,9 +176,7 @@ export async function syncPilgrimKnowledgeBase(
 
     const discoveredProducts: Array<{ url: string; handle: string; title: string }> = [];
     for (const smUrl of productSitemaps) {
-      const { response, retries } = await fetcher(smUrl, {
-        headers: { "User-Agent": "PilgrimGeoEngine/1.0" },
-      });
+      const { response, retries } = await fetcher(smUrl, fetchOpts);
       summary.retries += retries;
       if (!response.ok) continue;
       const xml = await response.text();
@@ -264,9 +268,7 @@ export async function syncPilgrimKnowledgeBase(
     `);
 
     for (const smUrl of articleSitemaps) {
-      const { response, retries } = await fetcher(smUrl, {
-        headers: { "User-Agent": "PilgrimGeoEngine/1.0" },
-      });
+      const { response, retries } = await fetcher(smUrl, fetchOpts);
       summary.retries += retries;
       if (!response.ok) continue;
       const xml = await response.text();

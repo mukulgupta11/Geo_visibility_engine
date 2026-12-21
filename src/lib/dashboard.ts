@@ -7,6 +7,7 @@ import { markStaleRunsFailed } from "./db";
 
 export interface DashboardData {
   snapshotFallback?: boolean;
+  isServerless?: boolean;
   configStatus: {
     geminiConfigured: boolean;
     openaiConfigured: boolean;
@@ -377,7 +378,10 @@ function loadCommittedOutputFallback(): {
 }
 
 export function getDashboardData(db: DatabaseSync): DashboardData {
-  markStaleRunsFailed(db);
+  const isServerless = Boolean(
+    process.env.NETLIFY || process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+  markStaleRunsFailed(db, isServerless ? 35_000 : 120_000);
   const cfg = getAiConfig();
   const configuredModels = [
     ...(cfg.geminiApiKey ? cfg.geminiBenchmarkModels : []),
@@ -520,8 +524,13 @@ export function getDashboardData(db: DatabaseSync): DashboardData {
     error_message: r.error_message ? String(r.error_message) : null,
   }));
 
+  const completedRunIds = new Set(
+    runs.filter((r) => r.status === "success" || r.status === "partial").map((r) => r.id)
+  );
+  const validParsedResponses = parsedResponses.filter((r) => completedRunIds.has(r.run_id));
+
   const successRunIds = Array.from(
-    new Set(parsedResponses.filter((r) => r.status === "success").map((r) => r.run_id))
+    new Set(validParsedResponses.filter((r) => r.status === "success").map((r) => r.run_id))
   ).sort((a, b) => b - a);
 
   const latestBenchRunId = successRunIds[0] ?? null;
@@ -639,7 +648,7 @@ export function getDashboardData(db: DatabaseSync): DashboardData {
 
   const needClusters = clusters.length === 0;
   const needDrafts = drafts.length === 0;
-  const needSov = parsedResponses.length === 0;
+  const needSov = successRunIds.length === 0;
   const fallback = needClusters || needDrafts || needSov ? loadCommittedOutputFallback() : null;
 
   const finalClusters = needClusters && fallback ? fallback.clusters : clusters;
@@ -650,6 +659,7 @@ export function getDashboardData(db: DatabaseSync): DashboardData {
   const finalLatestPilgrim = finalBrandComparison.find((b) => b.brand === "Pilgrim") || null;
 
   return {
+    isServerless,
     snapshotFallback: Boolean(
       fallback &&
         ((needClusters && fallback.clusters.length > 0) ||

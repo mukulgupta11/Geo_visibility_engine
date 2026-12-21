@@ -43,18 +43,27 @@ export async function runWeeklyPipeline(
     quickMode?: boolean;
     skipPace?: boolean;
     forceDrafts?: boolean;
+    existingRunId?: number;
+    questionIds?: string[];
+    finalizeRun?: boolean;
   } = {}
 ): Promise<PipelineRunResult> {
   const step = opts.step ?? "all";
   const runType = opts.runType ?? (step === "all" ? "weekly" : step === "export" ? "manual" : step);
   const startedAt = new Date().toISOString();
   const runDate = startedAt.slice(0, 10);
+  const finalizeRun = opts.finalizeRun ?? true;
 
-  const insertRun = db.prepare(`
-    INSERT INTO runs (run_type, run_date, started_at, status)
-    VALUES (?, ?, ?, 'running')
-  `);
-  const runId = Number(insertRun.run(runType, runDate, startedAt).lastInsertRowid);
+  let runId: number;
+  if (opts.existingRunId && opts.existingRunId > 0) {
+    runId = opts.existingRunId;
+  } else {
+    const insertRun = db.prepare(`
+      INSERT INTO runs (run_type, run_date, started_at, status)
+      VALUES (?, ?, ?, 'running')
+    `);
+    runId = Number(insertRun.run(runType, runDate, startedAt).lastInsertRowid);
+  }
 
   const notes: string[] = [];
   const errors: string[] = [];
@@ -70,7 +79,7 @@ export async function runWeeklyPipeline(
   if (!aiClient) {
     const cfg = getAiConfig();
     if (cfg.geminiApiKey) {
-      aiClient = createGeminiClient(cfg.geminiApiKey);
+      aiClient = createGeminiClient(cfg.geminiApiKey, { quickMode: opts.quickMode });
     } else {
       notes.push("GEMINI_API_KEY is not set; skipping AI question extraction, drafting, and Gemini benchmarking.");
     }
@@ -78,20 +87,36 @@ export async function runWeeklyPipeline(
 
   try {
     if (step === "all" || step === "ingest") {
-      const pilgrimRes = await syncPilgrimKnowledgeBase(db, {
-        enrichLimit: opts.enrichLimit ?? (opts.quickMode ? 0 : 12),
-        fetcher: opts.fetcher,
-      });
-      retriesCount += pilgrimRes.retries;
-      errors.push(...pilgrimRes.errors);
-      notes.push(
-        `Pilgrim catalog synced: ${pilgrimRes.productsDiscovered} hair-care products (${pilgrimRes.productsEnriched} newly enriched), ${pilgrimRes.articlesDiscovered} brand articles.`
-      );
+      const existingProductCount = (
+        db.prepare("SELECT COUNT(*) as c FROM pilgrim_products").get() as { c: number }
+      ).c;
 
-      const ingestRes = await ingestRedditDiscussions(db, runId, {
-        fetcher: opts.fetcher,
-        pagesPerSubreddit: opts.pagesPerSubreddit ?? (opts.quickMode ? 1 : 4),
-      });
+      const shouldSyncPilgrim = !opts.quickMode || existingProductCount === 0;
+      const [pilgrimRes, ingestRes] = await Promise.all([
+        shouldSyncPilgrim
+          ? syncPilgrimKnowledgeBase(db, {
+              enrichLimit: opts.enrichLimit ?? (opts.quickMode ? 0 : 12),
+              fetcher: opts.fetcher,
+              quickMode: opts.quickMode,
+            })
+          : Promise.resolve(null),
+        ingestRedditDiscussions(db, runId, {
+          fetcher: opts.fetcher,
+          pagesPerSubreddit: opts.pagesPerSubreddit ?? (opts.quickMode ? 1 : 4),
+          quickMode: opts.quickMode,
+        }),
+      ]);
+
+      if (pilgrimRes) {
+        retriesCount += pilgrimRes.retries;
+        errors.push(...pilgrimRes.errors);
+        notes.push(
+          `Pilgrim catalog synced: ${pilgrimRes.productsDiscovered} hair-care products (${pilgrimRes.productsEnriched} newly enriched), ${pilgrimRes.articlesDiscovered} brand articles.`
+        );
+      } else {
+        notes.push(`Pilgrim catalog ready (${existingProductCount} cached SKUs).`);
+      }
+
       ingestedCount = ingestRes.relevant;
       newDiscussionsCount = ingestRes.inserted;
       retriesCount += ingestRes.retries;
@@ -101,14 +126,18 @@ export async function runWeeklyPipeline(
       );
 
       if (aiClient) {
-        const clusterRes = await extractAndClusterDiscussions(db, aiClient, {
-          maxUnprocessed: opts.maxUnprocessed ?? (opts.quickMode ? 24 : 180),
-        });
-        extractedQuestionsCount = clusterRes.relevantQuestions;
-        retriesCount += clusterRes.retries;
-        notes.push(
-          `Clustering: ${clusterRes.processed} processed, ${clusterRes.newClusters} new clusters, ${clusterRes.mergedIntoExisting} merged (${clusterRes.totalClusters} total clusters).`
-        );
+        try {
+          const clusterRes = await extractAndClusterDiscussions(db, aiClient, {
+            maxUnprocessed: opts.maxUnprocessed ?? (opts.quickMode ? 8 : 180),
+          });
+          extractedQuestionsCount = clusterRes.relevantQuestions;
+          retriesCount += clusterRes.retries;
+          notes.push(
+            `Clustering: ${clusterRes.processed} processed, ${clusterRes.newClusters} new clusters, ${clusterRes.mergedIntoExisting} merged (${clusterRes.totalClusters} total clusters).`
+          );
+        } catch (err) {
+          errors.push(`AI clustering skipped: ${sanitizeErrorMessage(err)}`);
+        }
       }
 
       const scoredCount = scoreOpportunities(db);
@@ -117,10 +146,14 @@ export async function runWeeklyPipeline(
       }
 
       if (aiClient && !opts.skipDrafts && !opts.quickMode) {
-        const draftRes = await generateTopContentDrafts(db, aiClient, { force: opts.forceDrafts });
-        draftsGenerated = draftRes.generated;
-        retriesCount += draftRes.retries;
-        notes.push(`Content drafts: ${draftRes.generated} newly generated (${draftRes.files.length} active drafts in output/content).`);
+        try {
+          const draftRes = await generateTopContentDrafts(db, aiClient, { force: opts.forceDrafts });
+          draftsGenerated = draftRes.generated;
+          retriesCount += draftRes.retries;
+          notes.push(`Content drafts: ${draftRes.generated} newly generated (${draftRes.files.length} active drafts in output/content).`);
+        } catch (err) {
+          errors.push(`Draft generation skipped: ${sanitizeErrorMessage(err)}`);
+        }
       }
     }
 
@@ -130,11 +163,46 @@ export async function runWeeklyPipeline(
         adapters,
         skipPace: opts.skipPace ?? opts.quickMode,
         concurrency: opts.quickMode ? 3 : 1,
+        questionIds: opts.questionIds,
       });
-      benchmarkSuccessCount = benchRes.successCount;
-      benchmarkFailCount = benchRes.failCount;
       retriesCount += benchRes.retries;
       notes.push(...benchRes.notes);
+    }
+
+    const agg = db
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS ok,
+          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS fail
+        FROM benchmark_responses
+        WHERE run_id = ?
+      `)
+      .get(runId) as { ok: number | null; fail: number | null };
+    benchmarkSuccessCount = agg.ok || 0;
+    benchmarkFailCount = agg.fail || 0;
+
+    if (!finalizeRun) {
+      db.prepare(`
+        UPDATE runs
+        SET benchmark_success_count = ?, benchmark_fail_count = ?, retries_count = retries_count + ?
+        WHERE id = ?
+      `).run(benchmarkSuccessCount, benchmarkFailCount, retriesCount, runId);
+
+      return {
+        runId,
+        status: "partial",
+        ingestedCount,
+        newDiscussionsCount,
+        extractedQuestionsCount,
+        benchmarkSuccessCount,
+        benchmarkFailCount,
+        retriesCount,
+        questionsCsvRows: 0,
+        sovCsvRows: 0,
+        draftsGenerated,
+        notes,
+        errors,
+      };
     }
 
     const qCsv = exportQuestionsCsv(db);
@@ -149,9 +217,11 @@ export async function runWeeklyPipeline(
 
     db.prepare(`
       UPDATE runs
-      SET finished_at = ?, status = ?, ingested_count = ?, new_discussions_count = ?,
-          extracted_questions_count = ?, benchmark_success_count = ?, benchmark_fail_count = ?,
-          retries_count = ?, error_summary = ?
+      SET finished_at = ?, status = ?, ingested_count = CASE WHEN ingested_count > 0 THEN ingested_count ELSE ? END,
+          new_discussions_count = CASE WHEN new_discussions_count > 0 THEN new_discussions_count ELSE ? END,
+          extracted_questions_count = CASE WHEN extracted_questions_count > 0 THEN extracted_questions_count ELSE ? END,
+          benchmark_success_count = ?, benchmark_fail_count = ?,
+          retries_count = retries_count + ?, error_summary = ?
       WHERE id = ?
     `).run(
       new Date().toISOString(),
