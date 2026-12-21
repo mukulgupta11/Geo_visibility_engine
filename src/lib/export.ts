@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { TRACKED_BRANDS } from "./config";
+import { ensureWritablePath } from "./db";
 
 export function escapeCsvCell(value: string | number | null | undefined): string {
   const str = value === null || value === undefined ? "" : String(value);
@@ -23,8 +24,7 @@ export function exportQuestionsCsv(db: DatabaseSync, outPath = "output/questions
   filePath: string;
   rowCount: number;
 } {
-  const resolved = path.resolve(process.cwd(), outPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const resolved = ensureWritablePath(path.resolve(process.cwd(), outPath));
 
   const clusters = db
     .prepare(`
@@ -62,8 +62,7 @@ export function exportShareOfVoiceCsv(db: DatabaseSync, outPath = "output/share_
   filePath: string;
   rowCount: number;
 } {
-  const resolved = path.resolve(process.cwd(), outPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const resolved = ensureWritablePath(path.resolve(process.cwd(), outPath));
 
   const responses = db
     .prepare(`

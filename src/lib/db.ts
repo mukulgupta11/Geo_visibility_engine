@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { FIXED_BENCHMARK_QUESTIONS, loadLocalEnv } from "./config";
@@ -6,23 +7,42 @@ import { FIXED_BENCHMARK_QUESTIONS, loadLocalEnv } from "./config";
 let cachedDb: DatabaseSync | null = null;
 let cachedPath: string | null = null;
 
+export function ensureWritablePath(targetPath: string): string {
+  if (targetPath === ":memory:") return targetPath;
+  try {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.accessSync(path.dirname(targetPath), fs.constants.W_OK);
+    return targetPath;
+  } catch {
+    const rel = path.relative(process.cwd(), targetPath);
+    const fallback = path.join(
+      os.tmpdir(),
+      "pilgrim-geo",
+      rel.startsWith("..") ? path.basename(targetPath) : rel
+    );
+    fs.mkdirSync(path.dirname(fallback), { recursive: true });
+    return fallback;
+  }
+}
+
 export function getDbPath(): string {
   loadLocalEnv();
-  return path.resolve(process.cwd(), process.env.DATABASE_PATH?.trim() || "./data/pilgrim.db");
+  const configured = process.env.DATABASE_PATH?.trim();
+  if (configured) {
+    return path.resolve(process.cwd(), configured);
+  }
+  return path.join(process.cwd(), "data", "pilgrim.db");
 }
 
 export function getDb(customPath?: string): DatabaseSync {
-  const targetPath = customPath ? path.resolve(customPath) : getDbPath();
+  const requestedPath = customPath ? path.resolve(customPath) : getDbPath();
+  const targetPath = ensureWritablePath(requestedPath);
   if (cachedDb && cachedPath === targetPath) {
     return cachedDb;
   }
   if (cachedDb) {
     cachedDb.close();
     cachedDb = null;
-  }
-
-  if (targetPath !== ":memory:") {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   }
 
   const db = new DatabaseSync(targetPath);

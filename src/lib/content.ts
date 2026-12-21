@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { AiClient } from "./ai";
 import { getAiConfig } from "./config";
+import { ensureWritablePath } from "./db";
 
 const PROHIBITED_CLAIM_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: "Claims to cure hair loss/fall", regex: /\bcur(?:e|es|ing|ed)\s+(?:hair\s*(?:loss|fall)|baldness|alopecia)\b/i },
@@ -45,9 +46,10 @@ export async function generateTopContentDrafts(
   opts: { outputDir?: string; limit?: number; force?: boolean } = {}
 ): Promise<{ generated: number; retries: number; files: string[] }> {
   const cfg = getAiConfig();
-  const outputDir = path.resolve(process.cwd(), opts.outputDir || "output/content");
+  const outputDir = path.dirname(
+    ensureWritablePath(path.resolve(process.cwd(), opts.outputDir || "output/content", ".keep"))
+  );
   const limit = opts.limit ?? 3;
-  fs.mkdirSync(outputDir, { recursive: true });
 
   const topClusters = db
     .prepare(`

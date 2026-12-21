@@ -5,7 +5,7 @@ Internal brand intelligence platform tracking consumer hair-fall and hair-growth
 ## Architecture Overview
 
 - **Stack:** Next.js 15 (App Router, TypeScript), Tailwind CSS, Node.js `v24` built-in SQLite (`node:sqlite`), Vitest.
-- **Database (`./data/pilgrim.db`):** SQLite in WAL mode with 7 tables (`runs`, `discussions`, `question_clusters`, `pilgrim_products`, `brand_articles`, `content_drafts`, `benchmark_questions`, `benchmark_responses`) and uniqueness constraints (`discussions.external_id`, `pilgrim_products.handle`, `benchmark_responses(run_id, model, question_id)`).
+- **Database (`data/pilgrim.db`):** SQLite in WAL mode with 7 tables (`runs`, `discussions`, `question_clusters`, `pilgrim_products`, `brand_articles`, `content_drafts`, `benchmark_questions`, `benchmark_responses`) and uniqueness constraints (`discussions.external_id`, `pilgrim_products.handle`, `benchmark_responses(run_id, model, question_id)`).
 - **Consumer Signal Discovery (`src/lib/ingest.ts`):** Queries the public Arctic Shift Reddit archive (`arctic-shift.photon-reddit.com`) across `r/IndianSkincareAddicts`, `r/HaircareScience`, and `r/IndianBeautyDeals`, filtering strictly for hair-care discussions and upserting idempotently.
 - **Product Knowledge Base (`src/lib/products.ts`):** Auto-ingests hair-care products and existing brand blog articles from `https://discoverpilgrim.com/sitemap.xml` (respecting storefront rate limits without inventing claims or ingredients).
 - **Extraction, Semantic Clustering & Scoring (`src/lib/ai.ts`, `src/lib/cluster.ts`, `src/lib/opportunities.ts`):** Batches new discussions through Gemini (`gemini-3.5-flash-lite`), embeds extracted questions (`gemini-embedding-001`), assigns/creates intent-aware clusters via cosine similarity, and scores opportunities deterministically.
@@ -35,7 +35,7 @@ Configure `.env` (keep all keys server-side):
 | `GEMINI_ENABLE_SEARCH_GROUNDING` | No | `auto` | `auto`, `true`, or `false` (Free Tier restricts `google_search` grounding; `auto` degrades cleanly) |
 | `OPENAI_API_KEY` | Optional | — | Enables `gpt-6.2-sol` (`web_search` Responses API) |
 | `PERPLEXITY_API_KEY` | Optional | — | Enables `sonar` (Perplexity Chat Completions API) |
-| `DATABASE_PATH` | No | `./data/pilgrim.db` | SQLite database file path |
+| `DATABASE_PATH` | No | `data/pilgrim.db` (or `/tmp` fallback on read-only hosts) | SQLite database file path |
 
 ## Database Setup
 
